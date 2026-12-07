@@ -19,6 +19,12 @@ from flask import Flask, abort, jsonify, render_template, request
 from .db import DB, dumps_poly, loads
 from . import mathcore as mc
 
+# 演算树按「线性段」分页：每个段最多这么多个连续的改写步骤。
+# 分支（一个节点有两个分类子节点）处自然分段，各支从新段开始。
+SEGMENT_SIZE = 40
+# 旧的 /tree 嵌套视图只在较浅的树上保留，避免 JSON 嵌套过深。
+LEGACY_TREE_MAX_DEPTH = 150
+
 
 def create_app(db_path=None):
     db_path = db_path or os.environ.get("DB_PATH") or os.path.join(
@@ -60,20 +66,43 @@ def create_app(db_path=None):
 
     def subtree_ids(ch, nid):
         out, stack = [], [nid]
+        seen = set()
         while stack:
             cur = stack.pop()
+            if cur in seen:          # 防御损坏数据造成的环
+                continue
+            seen.add(cur)
             out.append(cur)
             stack.extend(ch.get(cur, []))
         return out
 
-    def path_conds(nodes, nid):
-        conds = []
+    def path_ids(nodes, nid):
+        """从根到 nid 的 id 序列（含两端）。用显式循环，不递归。"""
+        out = []
         cur = nodes[nid]
-        while cur["parent_id"] is not None:
-            if cur["cond_type"]:
-                conds.append((cur["cond_type"], Fraction(cur["cond_value"])))
-            cur = nodes[cur["parent_id"]]
-        conds.reverse()
+        seen = set()
+        while cur is not None:
+            if cur["id"] in seen:
+                raise ValueError("演算树数据损坏：检测到循环引用")
+            seen.add(cur["id"])
+            out.append(cur["id"])
+            parent_id = cur["parent_id"]
+            cur = nodes[parent_id] if parent_id is not None else None
+        out.reverse()
+        return out
+
+    def path_conds(nodes, nid):
+        """本支沿途条件（用于解集比较）。
+
+        依次收集所有「非空」的分界条件，结果与收集顺序无关：
+        comparison_domain 会先合并 eq 值、再合并 neq 值。用显式循环
+        而不是递归/回溯，长分支（1100 步）也不会触发 Python 递归上限。
+        """
+        conds = []
+        for pid in path_ids(nodes, nid):
+            n = nodes[pid]
+            if n["cond_type"]:
+                conds.append((n["cond_type"], Fraction(n["cond_value"])))
         return conds
 
     def load_attempt(aid):
@@ -99,23 +128,34 @@ def create_app(db_path=None):
         """节点 nid 的等式刚被修改（或被上游镜像）：让受影响的旧判定失效。
 
         - 直接改写子节点：其「与父节点一致」的判定失效 -> stale；
-        - 两个分类子节点：等式随父节点镜像更新，并递归处理其子树；
+        - 两个分类子节点：等式随父节点镜像更新，并继续处理其子树；
         - 其余更深节点的判定不依赖 nid 的等式，不受影响。
+
+        用显式栈遍历，避免很深的分类树触发 Python 递归上限。
         """
-        kids = ch.get(nid, [])
-        if len(kids) == 1:
-            db.update_node(kids[0], step_status="stale")
-            nodes[kids[0]]["step_status"] = "stale"
-        elif len(kids) == 2:
-            src = nodes[nid]
-            for kid in kids:
-                db.update_node(kid, p_json=src["p_json"], q_json=src["q_json"])
-                nodes[kid]["p_json"] = src["p_json"]
-                nodes[kid]["q_json"] = src["q_json"]
-                if not ch.get(kid) and nodes[kid]["leaf_status"]:
-                    db.update_node(kid, leaf_status="stale")
-                    nodes[kid]["leaf_status"] = "stale"
-                after_equation_change(nodes, ch, kid)
+        stack = [nid]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:          # 防御损坏数据造成的环
+                continue
+            seen.add(cur)
+            kids = ch.get(cur, [])
+            if len(kids) == 1:
+                kid = kids[0]
+                if nodes[kid]["step_status"] != "stale":
+                    db.update_node(kid, step_status="stale")
+                    nodes[kid]["step_status"] = "stale"
+            elif len(kids) == 2:
+                src = nodes[cur]
+                for kid in kids:
+                    db.update_node(kid, p_json=src["p_json"], q_json=src["q_json"])
+                    nodes[kid]["p_json"] = src["p_json"]
+                    nodes[kid]["q_json"] = src["q_json"]
+                    if not ch.get(kid) and nodes[kid]["leaf_status"]:
+                        db.update_node(kid, leaf_status="stale")
+                        nodes[kid]["leaf_status"] = "stale"
+                    stack.append(kid)
 
     def stale_whole_subtree(nodes, ch, nid):
         """分界值改变后，子树内所有改写判定与末支答案全部失效。"""
@@ -163,6 +203,9 @@ def create_app(db_path=None):
     # ------------------------------------------------- 树视图
 
     def node_view(nodes, ch, q_orig, nid):
+        return node_view_limited(nodes, ch, q_orig, nid, 0)
+
+    def node_view_limited(nodes, ch, q_orig, nid, depth):
         n = nodes[nid]
         p, q = polys_of(n)
         conds = path_conds(nodes, nid)
@@ -175,6 +218,13 @@ def create_app(db_path=None):
         split_value = None
         if len(kids) == 2 and nodes[kids[0]]["cond_value"] is not None:
             split_value = mc.fmt_frac(Fraction(nodes[kids[0]]["cond_value"]))
+        if depth > LEGACY_TREE_MAX_DEPTH:
+            children = []
+            truncated = True
+        else:
+            children = [node_view_limited(nodes, ch, q_orig, k, depth + 1)
+                        for k in kids]
+            truncated = False
         return {
             "id": nid,
             "parent_id": n["parent_id"],
@@ -186,14 +236,15 @@ def create_app(db_path=None):
             "q_text": mc.fmt_poly(q),
             "step_status": n["step_status"],
             "step_message": n["step_message"],
-            "is_leaf": not kids,
+            "is_leaf": not kids and not truncated,
             "leaf_answer": loads(n["leaf_answer_json"]) if n["leaf_answer_json"] else None,
             "leaf_status": n["leaf_status"],
             "leaf_message": n["leaf_message"],
             "conds_text": [("x = " if t == "eq" else "x ≠ ") + mc.fmt_frac(v)
                            for t, v in conds],
             "domain_text": mc.describe_domain(domain),
-            "children": [node_view(nodes, ch, q_orig, k) for k in kids],
+            "truncated": truncated,
+            "children": children,
         }
 
     def progress(nodes, ch):
@@ -211,7 +262,259 @@ def create_app(db_path=None):
             "can_submit": not steps_bad and not leaves_bad,
         }
 
+    # ------------------------------------------------- 分段视图
+
+    def build_segments(nodes, ch):
+        """把演算树切成若干「线性段」，每段最多 SEGMENT_SIZE 个连续节点。
+
+        分类分支处自然另起段：一个节点有两个分类子节点时，每支从新段开始。
+        纯线性长链只在段长上限处断段，因此段数约为深度/SEGMENT_SIZE。
+        全程用显式栈，不递归；按先序遍历展开，段序即阅读顺序。
+        """
+        root_id = next(n["id"] for n in nodes.values()
+                       if n["parent_id"] is None)
+        starts, segs = [], {}
+        stack = [root_id]
+        seen = set()
+        while stack:
+            start = stack.pop()
+            if start in seen:
+                continue
+            seen.add(start)
+            ids, cur, visited = [], start, set()
+            while cur is not None:
+                if cur in visited:          # 防御损坏数据造成的环
+                    break
+                visited.add(cur)
+                ids.append(cur)
+                kids = ch.get(cur, [])
+                if len(kids) == 1 and len(ids) < SEGMENT_SIZE:
+                    cur = kids[0]
+                    continue
+                if len(kids) == 1:          # 到了段长上限，下一段从子节点开始
+                    stack.append(kids[0])
+                else:                        # 叶子（无后续）或分类分支
+                    stack.extend(reversed(kids))
+                cur = None
+            segs[start] = ids
+            starts.append(start)
+        node_seg = {}
+        for sid, ids in segs.items():
+            for nid in ids:
+                node_seg[nid] = sid
+        return root_id, starts, segs, node_seg
+
+    def segment_metas(nodes, ch, starts, segs, node_seg):
+        metas = []
+        for index, sid in enumerate(starts):
+            ids = segs[sid]
+            first = nodes[sid]
+            cond_text = None
+            if first["cond_type"]:
+                sign = "=" if first["cond_type"] == "eq" else "≠"
+                cond_text = f"x {sign} {mc.fmt_frac(Fraction(first['cond_value']))}"
+            first_p, _ = polys_of(first)
+            step_bad = leaf_bad = leaf_total = leaves_answered = 0
+            for nid in ids:
+                n = nodes[nid]
+                if kind_of(n) != "root" and n["step_status"] != "valid":
+                    step_bad += 1
+                if not ch.get(nid):
+                    leaf_total += 1
+                    if n["leaf_status"] != "correct":
+                        leaf_bad += 1
+                    if n["leaf_answer_json"]:
+                        leaves_answered += 1
+            last = nodes[ids[-1]]
+            kids = ch.get(ids[-1], [])
+            next_ids = []
+            if len(kids) == 1:
+                next_ids = [kids[0]]
+            elif kids:
+                next_ids = kids
+            parent_id = first["parent_id"]
+            prev_id = node_seg.get(parent_id) if parent_id is not None else None
+            last_kid_ids = [node_seg[k] for k in kids if k in node_seg]
+            metas.append({
+                "id": sid,
+                "index": index,
+                "first_id": ids[0],
+                "last_id": ids[-1],
+                "first_parent_id": parent_id,
+                "node_count": len(ids),
+                "cond_text": cond_text,
+                "first_p_text": mc.fmt_poly(first_p),
+                "step_bad": step_bad,
+                "leaf_bad": leaf_bad,
+                "leaf_total": leaf_total,
+                "leaves_answered": leaves_answered,
+                "is_leaf_end": not kids,
+                "is_split_end": len(kids) == 2,
+                "next_ids": next_ids,
+                "next_segment_ids": last_kid_ids,
+                "prev_id": prev_id,
+            })
+        return metas
+
+    def ordered_ids(starts, segs):
+        out = []
+        for sid in starts:
+            out.extend(segs[sid])
+        return out
+
+    def segment_meta_payload(nodes, ch, q_orig):
+        root_id, starts, segs, node_seg = build_segments(nodes, ch)
+        metas = segment_metas(nodes, ch, starts, segs, node_seg)
+        return root_id, starts, segs, node_seg, metas
+
+    def node_brief(nodes, ch, q_orig, nid, conds=None):
+        n = nodes[nid]
+        p, q = polys_of(n)
+        if conds is None:
+            conds = path_conds(nodes, nid)
+        domain = mc.comparison_domain(q_orig, conds)
+        kids = ch.get(nid, [])
+        cond_text = None
+        if n["cond_type"]:
+            sign = "=" if n["cond_type"] == "eq" else "≠"
+            cond_text = f"x {sign} {mc.fmt_frac(Fraction(n['cond_value']))}"
+        split_value = None
+        if len(kids) == 2 and nodes[kids[0]]["cond_value"] is not None:
+            split_value = mc.fmt_frac(Fraction(nodes[kids[0]]["cond_value"]))
+        prev_eq_html = None
+        if n["parent_id"] is not None and n["parent_id"] in nodes:
+            pp, pq = polys_of(nodes[n["parent_id"]])
+            prev_eq_html = mc.fmt_equation_html(pp, pq)
+        return {
+            "id": nid,
+            "parent_id": n["parent_id"],
+            "kind": kind_of(n),
+            "cond_text": cond_text,
+            "split_value": split_value,
+            "eq_html": mc.fmt_equation_html(p, q),
+            "p_text": mc.fmt_poly(p),
+            "q_text": mc.fmt_poly(q),
+            "prev_eq_html": prev_eq_html,
+            "step_status": n["step_status"],
+            "step_message": n["step_message"],
+            "is_leaf": not kids,
+            "child_count": len(kids),
+            "leaf_answer": loads(n["leaf_answer_json"]) if n["leaf_answer_json"] else None,
+            "leaf_status": n["leaf_status"],
+            "leaf_message": n["leaf_message"],
+            "conds_text": [("x = " if t == "eq" else "x ≠ ") + mc.fmt_frac(v)
+                           for t, v in conds],
+            "domain_text": mc.describe_domain(domain),
+        }
+
+    def segment_payload(aid, sid):
+        attempt, problem, nodes = load_attempt(aid)
+        ch = children_map(nodes)
+        q_orig = mc.poly_from_json(loads(problem["q_json"]))
+        p_orig = mc.poly_from_json(loads(problem["p_json"]))
+        root_id, starts, segs, node_seg, metas = segment_meta_payload(
+            nodes, ch, q_orig)
+        if sid not in segs:
+            abort(404)
+        ids = segs[sid]
+        # 段的起点是一个节点 id；每段都从该起点的当前分支条件重新累计，
+        # 所以从任意段进入都能显示完整「沿途分支条件」。
+        conds = path_conds(nodes, ids[0])
+        lines = []
+        for i, nid in enumerate(ids):
+            n = nodes[nid]
+            if i > 0 and n["cond_type"]:
+                conds.append((n["cond_type"], Fraction(n["cond_value"])))
+            lines.append(node_brief(nodes, ch, q_orig, nid, conds))
+        meta = next(m for m in metas if m["id"] == sid)
+        index_of = {sid0: i for i, sid0 in enumerate(starts)}
+        next_segments = [
+            {"id": nid,
+             "cond_text": metas[index_of[nid]]["cond_text"] if nid in index_of else None}
+            for nid in meta["next_segment_ids"]
+        ]
+        # 完整分支路径（从原题起）：分段只是显示单位，分支条件仍完整累计
+        path = []
+        for pid in path_ids(nodes, ids[0]):
+            n = nodes[pid]
+            if n["cond_type"]:
+                path.append({
+                    "node_id": pid,
+                    "cond_text": ("x = " if n["cond_type"] == "eq" else "x ≠ ")
+                                 + mc.fmt_frac(Fraction(n["cond_value"])),
+                })
+        return {
+            "attempt": attempt,
+            "problem": {
+                "id": problem["id"],
+                "title": problem["title"],
+                "eq_html": mc.fmt_equation_html(p_orig, q_orig),
+                "domain_text": mc.describe_domain(mc.comparison_domain(q_orig, [])),
+            },
+            "segment": {
+                "id": sid,
+                "index": meta["index"],
+                "total": len(starts),
+                "first_id": meta["first_id"],
+                "last_id": meta["last_id"],
+                "node_count": meta["node_count"],
+                "cond_text": meta["cond_text"],
+                "next_segments": next_segments,
+                "path": path,
+                "nodes": lines,
+            },
+            "progress": progress(nodes, ch),
+        }
+
+    def overview_payload(aid):
+        attempt, problem, nodes = load_attempt(aid)
+        ch = children_map(nodes)
+        q_orig = mc.poly_from_json(loads(problem["q_json"]))
+        p_orig = mc.poly_from_json(loads(problem["p_json"]))
+        root_id, starts, segs, node_seg, metas = segment_meta_payload(
+            nodes, ch, q_orig)
+        ordered = ordered_ids(starts, segs)
+        first_bad_step = None
+        first_unanswered = None
+        first_bad_leaf = None
+        for nid in ordered:
+            n = nodes[nid]
+            if (first_bad_step is None and kind_of(n) != "root"
+                    and n["step_status"] != "valid"):
+                first_bad_step = nid
+            if not ch.get(nid):
+                if first_unanswered is None and not n["leaf_answer_json"]:
+                    first_unanswered = nid
+                if first_bad_leaf is None and n["leaf_status"] != "correct":
+                    first_bad_leaf = nid
+        def target(nid, text):
+            if nid is None:
+                return None
+            return {"node_id": nid, "segment_id": node_seg.get(nid),
+                    "text": text}
+        return {
+            "attempt": attempt,
+            "problem": {
+                "id": problem["id"],
+                "title": problem["title"],
+                "eq_html": mc.fmt_equation_html(p_orig, q_orig),
+                "domain_text": mc.describe_domain(mc.comparison_domain(q_orig, [])),
+            },
+            "progress": progress(nodes, ch),
+            "segment_size": SEGMENT_SIZE,
+            "segments": metas,
+            "first_segment_id": starts[0] if starts else None,
+            "last_segment_id": starts[-1] if starts else None,
+            "jump": {
+                "first_bad_step": target(first_bad_step, "未通过的步骤"),
+                "first_unanswered_leaf": target(first_unanswered, "未答末支"),
+                "first_bad_leaf": target(first_bad_leaf, "未通过的末支答案"),
+            },
+        }
+
     def tree_payload(aid):
+        """兼容旧接口的一次性树视图。深树超过 LEGACY_TREE_MAX_DEPTH 会截断，
+        新前端请用 /overview + /segments/<id>。"""
         attempt, problem, nodes = load_attempt(aid)
         ch = children_map(nodes)
         root_id = next(n["id"] for n in nodes.values() if n["parent_id"] is None)
@@ -283,6 +586,18 @@ def create_app(db_path=None):
     @api
     def api_tree(aid):
         return jsonify(tree_payload(aid))
+
+    @app.get("/api/attempts/<int:aid>/overview")
+    @api
+    def api_overview(aid):
+        """全卷进度与分段目录（不含全部节点内容，长卷也只返回摘要）。"""
+        return jsonify(overview_payload(aid))
+
+    @app.get("/api/attempts/<int:aid>/segments/<int:sid>")
+    @api
+    def api_segment(aid, sid):
+        """按段取数：只返回该段连续节点的详情，不随总长度线性变深。"""
+        return jsonify(segment_payload(aid, sid))
 
     # ------------------------------------------------------------ API：演算操作
 
@@ -386,9 +701,21 @@ def create_app(db_path=None):
         if len(kids) != 2 or not all(nodes[k]["cond_type"] for k in kids):
             raise ValueError("该步骤没有分类讨论分支")
         a = mc.parse_rational(data.get("value", ""))
+        q_orig = mc.poly_from_json(loads(problem["q_json"]))
+        conds = path_conds(nodes, nid)
+        d_eq = mc.comparison_domain(q_orig, conds + [("eq", a)])
+        a_txt = mc.fmt_frac(a)
+        msg_eq = f"分类讨论：x = {a_txt}"
+        if d_eq.is_empty():
+            msg_eq += "；注意：该值不在原题定义域内或与本支已有条件矛盾，本支定义域为空"
+        msg_neq = f"分类讨论：x ≠ {a_txt}"
         for k in kids:
-            db.update_node(k, cond_value=str(a))
+            db.update_node(k, cond_value=str(a),
+                           step_message=msg_eq if nodes[k]["cond_type"] == "eq"
+                           else msg_neq)
             nodes[k]["cond_value"] = str(a)
+            nodes[k]["step_message"] = (
+                msg_eq if nodes[k]["cond_type"] == "eq" else msg_neq)
             stale_whole_subtree(nodes, ch, k)
         return jsonify({"ok": True})
 

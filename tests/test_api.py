@@ -305,6 +305,182 @@ def test_pages_render():
         assert r.status_code == 200, url
 
 
+# ------------------------------------------------------------ 长作答：分段加载 / 续答 / 交卷
+
+SEG_SIZE_FOR_TEST = 40
+
+
+def _seed_long_chain(db, steps):
+    """直接写库造一条很长的纯线性作答链（模拟历史遗留的长草稿）。"""
+    from app import mathcore as mc2
+    from app.db import dumps_poly
+
+    def pj(t):
+        return dumps_poly(mc2.poly_to_json(mc2.parse_poly(t)))
+
+    pid = db.create_problem("长卷", pj("(x-1)(x-2)"), pj("(x-2)(x+3)"))
+    aid = db.create_attempt(pid, "长卷学生")
+    parent = db.add_node(aid, None, pj("(x-1)(x-2)"), pj("(x-2)(x+3)"),
+                         step_message="原题")
+    _first, parent = db.add_nodes_bulk(
+        aid, parent, pj("(x-1)(x-2)"), pj("1"), steps,
+        step_message="约分变形")
+    return pid, aid, parent
+
+
+def test_long_chain_segments_and_continue():
+    """1100 步纯线性长链：概览与按段取数都成功，且能在末段继续改写、交卷。"""
+    c, _path = make_client()
+    app = c.application
+    db = app.config["DB"]
+    pid, aid, last = _seed_long_chain(db, 1105)
+    db.update_node(last, leaf_status="correct", leaf_message="答案正确",
+                   leaf_answer_json='{"type": "finite", "values": ["1"]}')
+    assert len(db.get_nodes(aid)) == 1106
+
+    # 旧的嵌套接口对长卷不 500（超过 150 层就会截断成 truncated 标记）
+    r = c.get(f"/api/attempts/{aid}/tree")
+    assert r.status_code == 200
+
+    ov = c.get(f"/api/attempts/{aid}/overview")
+    assert ov.status_code == 200
+    o = ov.get_json()
+    assert o["progress"]["steps_total"] == 1105
+    assert o["progress"]["steps_bad"] == 0
+    assert o["jump"]["first_bad_step"] is None
+    assert o["jump"]["first_unanswered_leaf"] is None
+    # 每个线性段不超过段长上限，段数覆盖全部节点
+    assert max(m["node_count"] for m in o["segments"]) <= SEG_SIZE_FOR_TEST
+    covered = sum(m["node_count"] for m in o["segments"])
+    assert covered == 1106
+    assert o["first_segment_id"] == o["segments"][0]["id"]
+    last_seg_id = o["segments"][-1]["id"]
+    assert o["last_segment_id"] == last_seg_id
+
+    # 末段能看到上一步等式和完整沿途条件
+    seg = c.get(f"/api/attempts/{aid}/segments/{last_seg_id}").get_json()["segment"]
+    assert seg["next_segments"] == []
+    tail = seg["nodes"][-1]
+    assert tail["is_leaf"] and tail["leaf_status"] == "correct"
+    assert tail["prev_eq_html"] is not None
+
+    # 从末段继续改写：新节点并入末段，再从新的末支答对并交卷
+    r = rewrite(c, aid, tail["id"], "(x-1)", "1")
+    assert r["valid"] is True
+    grown = c.get(f"/api/attempts/{aid}/segments/{last_seg_id}").get_json()["segment"]
+    assert grown["nodes"][-1]["id"] == tail["id"] + 1
+    assert grown["nodes"][-1]["is_leaf"]
+    r = answer(c, aid, tail["id"] + 1, "finite", "1")
+    assert r["correct"] is True, r
+    r = c.post(f"/api/attempts/{aid}/submit").get_json()
+    assert r["ok"] and r["final_text"] == "{ 1 }", r
+
+    # 教师只读视图（已交卷）也能分段查看
+    ro = c.get(f"/api/attempts/{aid}/overview").get_json()
+    assert ro["attempt"]["submitted"] == 1
+    seg = c.get(f"/api/attempts/{aid}/segments/{ro['last_segment_id']}")
+    assert seg.status_code == 200
+
+
+def test_overview_jump_targets():
+    """全卷进度里能定位到出问题的步骤，并给出所在段。"""
+    c, _ = make_client()
+    pid = create_problem(c)
+    aid = create_attempt(c, pid)
+    root_id = tree(c, aid)["root"]["id"]
+    rewrite(c, aid, root_id, "(x-1)(x+1)", "1")   # 错一步：增根
+    n1 = flat(tree(c, aid)["root"])[1]
+    rewrite(c, aid, n1["id"], "(x-1)", "1")       # 继续写
+    o = c.get(f"/api/attempts/{aid}/overview").get_json()
+    bad = o["jump"]["first_bad_step"]
+    assert bad and bad["node_id"] == n1["id"]
+    assert bad["segment_id"] in [m["id"] for m in o["segments"]]
+    # 最后一支还没填答案
+    last = o["jump"]["first_unanswered_leaf"]
+    assert last is not None and last["segment_id"] in [m["id"] for m in o["segments"]]
+
+
+def test_split_edit_updates_unopened_segments():
+    """改上游分界值后，即便某些段从未打开，其判定状态也已更新。"""
+    c, _ = make_client()
+    pid = create_problem(c)
+    aid = create_attempt(c, pid)
+    root_id = tree(c, aid)["root"]["id"]
+    c.post(f"/api/nodes/{root_id}/split", json={"attempt_id": aid, "value": "2"})
+    nodes = flat(tree(c, aid)["root"])
+    eq_node = next(n for n in nodes if n["cond_text"] == "x = 2")
+    neq_node = next(n for n in nodes if n["cond_text"] == "x ≠ 2")
+    # 两支各写一步并填答案（x=2 支定义域为空 -> 空集；x≠2 支 -> {1}）
+    rewrite(c, aid, eq_node["id"], "(x-1)(x-2)", "1")
+    eq_leaf = [n for n in flat(tree(c, aid)["root"])
+               if n["is_leaf"] and n["parent_id"] is not None][0]
+    assert answer(c, aid, eq_leaf["id"], "empty")["correct"] is True
+    rewrite(c, aid, neq_node["id"], "(x-1)(x-2)", "1")
+    neq_leaf = [n for n in flat(tree(c, aid)["root"])
+                if n["is_leaf"] and n["id"] != eq_leaf["id"]][0]
+    assert answer(c, aid, neq_leaf["id"], "finite", "1")["correct"] is True
+
+    # 修改分界值 2 -> 0；两分支（含尚未打开的深段）旧判定全部失效
+    c.post(f"/api/nodes/{root_id}/edit_split",
+           json={"attempt_id": aid, "value": "0"})
+    # 不打开任何段，直接看概况：状态已经变
+    o = c.get(f"/api/attempts/{aid}/overview").get_json()
+    bad_segments = [m for m in o["segments"] if m["step_bad"] or m["leaf_bad"]]
+    assert len(bad_segments) == 2
+    assert o["progress"]["steps_bad"] == 2
+    assert o["progress"]["leaves_bad"] == 2
+    # 逐段打开也显示 stale
+    stale = 0
+    for m in o["segments"]:
+        seg = c.get(f"/api/attempts/{aid}/segments/{m['id']}").get_json()["segment"]
+        for n in seg["nodes"]:
+            if n["step_status"] == "stale":
+                stale += 1
+            if n["is_leaf"] and n["leaf_status"] == "stale":
+                stale += 1
+    assert stale == 4
+
+
+# ------------------------------------------------------------ 深链/长链不触发递归上限
+
+def test_deep_rewrite_chain_no_recursion_error():
+    """1100 步连续改写全程走 API（而非直接写库），验证服务端不递归爆栈。"""
+    c, _ = make_client()
+    pid = create_problem(c)
+    aid = create_attempt(c, pid)
+    nid = tree(c, aid)["root"]["id"]
+    for _ in range(1100):
+        r = rewrite(c, aid, nid, "(x-1)(x-2)", "1")
+        assert r["valid"] is True, r
+        nid += 1
+    assert answer(c, aid, nid, "finite", "1")["correct"] is True
+    r = c.post(f"/api/attempts/{aid}/submit").get_json()
+    assert r["ok"] and r["final_text"] == "{ 1 }"
+
+
+def test_deep_split_tree_no_recursion_error():
+    """连续分类讨论形成很深的树：修改上游等式/分界值的级联也不递归。"""
+    c, _ = make_client()
+    pid = create_problem(c)
+    aid = create_attempt(c, pid)
+    nid = tree(c, aid)["root"]["id"]
+    # 200 层分类，每层取 x≠k 支继续下钻
+    for k in range(200):
+        r = c.post(f"/api/nodes/{nid}/split",
+                   json={"attempt_id": aid, "value": str(k)}).get_json()
+        assert r["ok"], r
+        ov = c.get(f"/api/attempts/{aid}/overview").get_json()
+        # 新分出的 x≠k 支起点是 nid 的第一个子节点之后
+        seg = c.get(f"/api/attempts/{aid}/segments/{nid}").get_json()["segment"]
+        nxt = seg["next_segments"]
+        assert len(nxt) == 2
+        nid = nxt[1]["id"]   # x≠k 支
+        assert seg["nodes"][-1]["child_count"] == 2
+    ov = c.get(f"/api/attempts/{aid}/overview")
+    assert ov.status_code == 200
+    assert len(ov.get_json()["segments"]) > 200
+
+
 # ------------------------------------------------------------ 直接运行
 
 if __name__ == "__main__":

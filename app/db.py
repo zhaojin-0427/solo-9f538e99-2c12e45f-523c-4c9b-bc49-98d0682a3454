@@ -124,6 +124,33 @@ class DB:
             )
             return cur.lastrowid
 
+    def add_nodes_bulk(self, attempt_id, base_parent_id, p_json, q_json,
+                       count, step_message=""):
+        """一次插入 count 个线性连续节点，返回 (首个 id, 末个 id)。
+
+        用于导入/迁移旧长作答：逐行 add_node 会很慢，这里在单个事务里
+        批量写入。parent 链为 base_parent -> n1 -> n2 -> ... -> n_count。
+        """
+        if count <= 0:
+            return None, base_parent_id
+        ts = now()
+        with self.connect() as conn:
+            first = conn.execute(
+                "INSERT INTO nodes(attempt_id, parent_id, p_json, q_json,"
+                " step_status, step_message, created_at) VALUES(?,?,?,?,?,?,?)",
+                (attempt_id, base_parent_id, p_json, q_json, "valid",
+                 step_message, ts),
+            ).lastrowid
+            parent = first
+            for _ in range(count - 1):
+                parent = conn.execute(
+                    "INSERT INTO nodes(attempt_id, parent_id, p_json, q_json,"
+                    " step_status, step_message, created_at) VALUES(?,?,?,?,?,?,?)",
+                    (attempt_id, parent, p_json, q_json, "valid",
+                     step_message, ts),
+                ).lastrowid
+            return first, parent
+
     def get_nodes(self, attempt_id):
         """返回 {id: dict}，键为节点 id。"""
         with self.connect() as conn:

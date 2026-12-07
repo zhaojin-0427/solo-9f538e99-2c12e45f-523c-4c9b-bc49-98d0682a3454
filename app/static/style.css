@@ -64,6 +64,30 @@ button:disabled { background: #aab; cursor: not-allowed; }
 .node.invalid { border-left-color: #c73e3e; }
 .node.stale { border-left-color: #e0a020; }
 .node .kids { margin-left: 26px; padding-left: 14px; border-left: 2px dashed #d5dae3; }
+
+/* 分段视图（长作答） */
+.segcard { padding-top: 10px; }
+.segindex { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+.seg-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid #c9d4e6; background: #f4f7fc; color: #2c4a7c;
+  border-radius: 12px; padding: 2px 9px; font-size: 12px; text-decoration: none;
+}
+.seg-chip:hover { background: #e4ecf9; }
+.seg-chip.active { background: #2c4a7c; color: #fff; border-color: #2c4a7c; }
+.seg-chip .chip-cond { opacity: .8; }
+.segnav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+.jumpbar { margin-top: 8px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.line {
+  background: #fff; border: 1px solid #dfe3ea; border-left: 5px solid #c9cfd8;
+  border-radius: 8px; padding: 10px 14px; margin: 8px 0;
+}
+.line.valid { border-left-color: #2e9e4f; }
+.line.invalid { border-left-color: #c73e3e; }
+.line.stale { border-left-color: #e0a020; }
+.line.highlight { box-shadow: 0 0 0 3px #ffe08a; }
+.prev-eq { font-size: 14px; color: #666; margin: 2px 0 4px; }
+.tag.warn { background: #fdf0d5; color: #9a6a00; margin-left: 2px; }
 .eqline { font-size: 18px; margin: 4px 0; }
 .frac { display: inline-flex; flex-direction: column; text-align: center; vertical-align: middle; }
 .frac .fn { border-bottom: 1.5px solid #333; padding: 0 6px; }
